@@ -1,99 +1,39 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { BookOpen, Edit3, MessageSquare, Sparkles, Send, Trash2, CheckCircle2, Wand2, Lightbulb, Settings, FolderOpen, ChevronLeft, ChevronRight, Upload, Loader2 } from 'lucide-react';
+import { BookOpen, Edit3, Trash2, CheckCircle2, FolderOpen, ChevronLeft, ChevronRight, Upload, Loader2, Download, PanelRightClose, PanelRightOpen } from 'lucide-react';
 import { parseEpub, parsePdf } from './bookParser';
 
-const MODEL_NAME = "gemini-2.5-flash";
-
-const SAMPLE_TEXT = `欢迎使用阅读助手
-
-点击上方「打开书籍」按钮，选择一本 epub 或 pdf 格式的电子书开始阅读。
-
-支持的格式：
-- EPUB (.epub) — 适合小说、人文类书籍
-- PDF (.pdf) — 适合扫描版、学术论文
-
-选中文字即可高亮并记录笔记，右侧 AI 伴读随时为你解答。`;
-
-async function fetchGeminiWithRetry(apiKey, prompt, isJson = false, retries = 5) {
-  const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL_NAME}:generateContent?key=${apiKey}`;
-  const delays = [1000, 2000, 4000, 8000, 16000];
-  const payload = { contents: [{ parts: [{ text: prompt }] }] };
-
-  if (isJson) {
-    payload.generationConfig = {
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: "OBJECT",
-        properties: {
-          organized_notes: {
-            type: "ARRAY",
-            items: {
-              type: "OBJECT",
-              properties: {
-                theme: { type: "STRING" },
-                summary: { type: "STRING" },
-                original_quotes: { type: "ARRAY", items: { type: "STRING" } }
-              }
-            }
-          }
-        }
-      }
-    };
-  }
-
-  for (let i = 0; i < retries; i++) {
-    try {
-      const response = await fetch(apiUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
-      const data = await response.json();
-      return data.candidates[0].content.parts[0].text;
-    } catch (e) {
-      if (i === retries - 1) throw e;
-      await new Promise(res => setTimeout(res, delays[i]));
-    }
-  }
-}
+const NOTES_STORAGE_KEY = 'reading_app_notes';
+const BOOK_STATE_KEY = 'reading_app_book_state';
 
 export default function App() {
-  const [apiKey, setApiKey] = useState(() => localStorage.getItem('gemini_api_key') || '');
-  const [showSettings, setShowSettings] = useState(false);
-
   // Book state
   const [bookTitle, setBookTitle] = useState('');
   const [chapters, setChapters] = useState([]);
   const [chapterIndex, setChapterIndex] = useState(0);
-  const [bookText, setBookText] = useState(SAMPLE_TEXT);
+  const [bookText, setBookText] = useState('');
   const [isLoadingBook, setIsLoadingBook] = useState(false);
   const [showChapterList, setShowChapterList] = useState(false);
 
+  // Notes state - load from localStorage
   const [highlights, setHighlights] = useState([]);
-  const [notes, setNotes] = useState([]);
+  const [notes, setNotes] = useState(() => {
+    try {
+      const saved = localStorage.getItem(NOTES_STORAGE_KEY);
+      return saved ? JSON.parse(saved) : [];
+    } catch { return []; }
+  });
   const [draftNote, setDraftNote] = useState({ quote: "", content: "" });
 
-  const [chatMessages, setChatMessages] = useState([
-    { role: 'model', text: '你好！我是你的阅读AI助手。打开一本书，遇到不懂的概念随时问我。' }
-  ]);
-  const [chatInput, setChatInput] = useState('');
-  const [isChatLoading, setIsChatLoading] = useState(false);
-  const [isOrganizing, setIsOrganizing] = useState(false);
-  const [isPolishing, setIsPolishing] = useState(false);
+  // UI state
+  const [notesOpen, setNotesOpen] = useState(true);
 
-  const chatEndRef = useRef(null);
   const fileInputRef = useRef(null);
   const readingPanelRef = useRef(null);
 
-  const saveApiKey = (key) => {
-    setApiKey(key);
-    localStorage.setItem('gemini_api_key', key);
-  };
-
+  // Auto-save notes to localStorage
   useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [chatMessages]);
+    localStorage.setItem(NOTES_STORAGE_KEY, JSON.stringify(notes));
+  }, [notes]);
 
   // When chapter changes, update bookText and reset highlights
   useEffect(() => {
@@ -132,11 +72,6 @@ export default function App() {
       setChapters(result.chapters);
       setChapterIndex(0);
       setHighlights([]);
-
-      setChatMessages(prev => [...prev, {
-        role: 'model',
-        text: `已加载《${result.title}》，共 ${result.chapters.length} 个章节。开始阅读吧！有问题随时问我。`
-      }]);
     } catch (error) {
       console.error('Book parsing error:', error);
       alert('文件解析失败：' + error.message);
@@ -196,90 +131,51 @@ export default function App() {
   // --- Notes ---
   const saveNote = () => {
     if (!draftNote.content.trim()) return;
-    setNotes([...notes, {
+    setNotes(prev => [...prev, {
       id: Date.now().toString(),
+      book: bookTitle || '未知',
+      chapter: chapters[chapterIndex]?.title || '',
       quote: draftNote.quote,
       content: draftNote.content,
-      timestamp: new Date().toLocaleTimeString()
+      timestamp: new Date().toLocaleString()
     }]);
     setDraftNote({ quote: "", content: "" });
   };
 
   const deleteNote = (id) => setNotes(notes.filter(n => n.id !== id));
 
-  // --- AI ---
-  const handleSendMessage = async () => {
-    if (!chatInput.trim()) return;
-    if (!apiKey) { setShowSettings(true); return; }
+  // Export notes to Markdown
+  const exportNotes = () => {
+    if (notes.length === 0) return;
 
-    const userMsg = { role: 'user', text: chatInput };
-    setChatMessages(prev => [...prev, userMsg]);
-    setChatInput('');
-    setIsChatLoading(true);
+    const grouped = {};
+    notes.forEach(n => {
+      const key = n.book || '未分类';
+      if (!grouped[key]) grouped[key] = [];
+      grouped[key].push(n);
+    });
 
-    try {
-      const currentChapterText = bookText.slice(0, 2000);
-      const systemContext = `你是一个高级阅读助手。当前用户正在阅读《${bookTitle || '未知'}》。\n\n当前章节内容（节选）：\n${currentChapterText}\n\n用户问题：`;
-      const aiResponseText = await fetchGeminiWithRetry(apiKey, systemContext + chatInput);
-      setChatMessages(prev => [...prev, { role: 'model', text: aiResponseText }]);
-    } catch (error) {
-      setChatMessages(prev => [...prev, { role: 'model', text: '网络请求失败，请稍后再试。' }]);
-    } finally {
-      setIsChatLoading(false);
-    }
-  };
+    let md = `# 阅读笔记\n\n导出时间：${new Date().toLocaleString()}\n\n`;
 
-  const organizeNotesByAI = async () => {
-    if (notes.length < 2) { alert("请至少记录2条以上的笔记再进行AI整理。"); return; }
-    if (!apiKey) { setShowSettings(true); return; }
-    setIsOrganizing(true);
-    try {
-      const notesString = notes.map((n, i) => `笔记${i+1}: 引用["${n.quote}"] -> 我的思考: "${n.content}"`).join('\n');
-      const prompt = `分析以下用户的阅读笔记，将它们按主题分类，并提炼核心观点。返回要求的JSON格式。\n\n${notesString}`;
-      const jsonResponse = await fetchGeminiWithRetry(apiKey, prompt, true);
-      const data = JSON.parse(jsonResponse);
-      let responseText = "### AI 笔记整理报告\n\n";
-      data.organized_notes.forEach(item => {
-        responseText += `**主题：${item.theme}**\n* 核心提炼：${item.summary}\n\n`;
+    Object.entries(grouped).forEach(([book, bookNotes]) => {
+      md += `## ${book}\n\n`;
+      bookNotes.forEach((n, i) => {
+        md += `### 笔记 ${i + 1}`;
+        if (n.chapter) md += ` (${n.chapter})`;
+        md += `\n\n`;
+        if (n.quote) md += `> ${n.quote}\n\n`;
+        md += `${n.content}\n\n`;
+        md += `*${n.timestamp}*\n\n---\n\n`;
       });
-      setChatMessages(prev => [...prev, { role: 'model', text: responseText }]);
-    } catch (error) {
-      alert("AI整理失败：" + error.message);
-    } finally {
-      setIsOrganizing(false);
-    }
-  };
+    });
 
-  const polishNote = async () => {
-    if (!draftNote.content.trim()) return;
-    if (!apiKey) { setShowSettings(true); return; }
-    setIsPolishing(true);
-    try {
-      const prompt = `请作为一位资深的编辑和学者，对下面这段简短的阅读笔记进行润色、深化和扩写。使其更具逻辑性，表达更专业深入。请只返回修改后的文本。\n\n我的原笔记内容：${draftNote.content}`;
-      const expandedText = await fetchGeminiWithRetry(apiKey, prompt);
-      setDraftNote(prev => ({ ...prev, content: expandedText }));
-    } catch (error) {
-      alert("润色失败：" + error.message);
-    } finally {
-      setIsPolishing(false);
-    }
-  };
-
-  const generateQuiz = async () => {
-    if (!apiKey) { setShowSettings(true); return; }
-    const userMsg = { role: 'user', text: "请基于当前阅读内容给我出几道测试题。" };
-    setChatMessages(prev => [...prev, userMsg]);
-    setIsChatLoading(true);
-    try {
-      const currentChapterText = bookText.slice(0, 3000);
-      const prompt = `你是一个严谨的阅读导师。请基于以下文本，生成3道具有启发性的简答题。直接列出题目，不要给出答案。\n\n${currentChapterText}`;
-      const aiResponseText = await fetchGeminiWithRetry(apiKey, prompt);
-      setChatMessages(prev => [...prev, { role: 'model', text: aiResponseText }]);
-    } catch (error) {
-      setChatMessages(prev => [...prev, { role: 'model', text: '出题失败，请稍后再试。' }]);
-    } finally {
-      setIsChatLoading(false);
-    }
+    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `reading-notes-${new Date().toISOString().slice(0, 10)}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   return (
@@ -293,31 +189,6 @@ export default function App() {
         className="hidden"
         onChange={handleFileSelect}
       />
-
-      {/* Settings modal */}
-      {showSettings && (
-        <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center" onClick={() => setShowSettings(false)}>
-          <div className="bg-white rounded-2xl p-6 w-96 shadow-2xl" onClick={e => e.stopPropagation()}>
-            <h3 className="font-semibold text-lg mb-4 flex items-center">
-              <Settings className="w-5 h-5 mr-2" /> 设置 Gemini API Key
-            </h3>
-            <input
-              type="password"
-              value={apiKey}
-              onChange={e => saveApiKey(e.target.value)}
-              placeholder="输入你的 Gemini API Key..."
-              className="w-full px-4 py-3 border border-slate-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
-            />
-            <p className="text-xs text-slate-400 mt-2 m-0">
-              免费申请：<a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer" className="text-indigo-500 underline">aistudio.google.com/apikey</a>
-              <br />Key 保存在浏览器本地，不会上传到任何服务器。
-            </p>
-            <button onClick={() => setShowSettings(false)} className="mt-4 w-full bg-indigo-600 text-white py-2 rounded-lg hover:bg-indigo-700 transition-colors">
-              确定
-            </button>
-          </div>
-        </div>
-      )}
 
       {/* Chapter list modal */}
       {showChapterList && chapters.length > 0 && (
@@ -345,14 +216,14 @@ export default function App() {
         </div>
       )}
 
-      {/* ================= Column 1: Reading Panel (40%) ================= */}
-      <div className="w-[40%] h-full border-r border-slate-200 bg-white flex flex-col shadow-sm z-10">
+      {/* ================= Reading Panel ================= */}
+      <div className={`h-full border-r border-slate-200 bg-white flex flex-col shadow-sm z-10 transition-all duration-300 ${notesOpen ? 'w-[60%]' : 'w-full'}`}>
         {/* Header */}
         <div className="h-14 border-b border-slate-100 flex items-center justify-between px-4 bg-slate-50/50">
           <div className="flex items-center min-w-0">
             <BookOpen className="w-5 h-5 mr-2 text-indigo-600 shrink-0" />
             <h1 className="font-semibold text-base m-0 truncate">
-              {bookTitle || '阅读面板'}
+              {bookTitle || '阅读助手'}
             </h1>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -366,8 +237,12 @@ export default function App() {
                 : <><FolderOpen className="w-3 h-3 mr-1" /> 打开书籍</>
               }
             </button>
-            <button onClick={() => setShowSettings(true)} className="text-slate-400 hover:text-slate-600">
-              <Settings className="w-4 h-4" />
+            <button
+              onClick={() => setNotesOpen(!notesOpen)}
+              className="text-slate-400 hover:text-slate-600 p-1"
+              title={notesOpen ? '收起笔记' : '展开笔记'}
+            >
+              {notesOpen ? <PanelRightClose className="w-4 h-4" /> : <PanelRightOpen className="w-4 h-4" />}
             </button>
           </div>
         </div>
@@ -422,7 +297,7 @@ export default function App() {
               </button>
             </div>
           ) : (
-            <div className="max-w-2xl mx-auto text-slate-700">
+            <div className="max-w-3xl mx-auto text-slate-700">
               {renderBookText()}
             </div>
           )}
@@ -435,145 +310,80 @@ export default function App() {
         )}
       </div>
 
-      {/* ================= Column 2: Notes (30%) ================= */}
-      <div className="w-[30%] h-full border-r border-slate-200 bg-[#fbfbf9] flex flex-col">
-        <div className="h-14 border-b border-slate-200 flex items-center justify-between px-6 bg-white shadow-sm z-10">
-          <div className="flex items-center">
-            <Edit3 className="w-5 h-5 mr-2 text-emerald-600" />
-            <h2 className="font-semibold m-0">我的笔记 <span className="text-sm font-normal text-slate-400">({notes.length})</span></h2>
-          </div>
-          <button
-            onClick={organizeNotesByAI}
-            disabled={isOrganizing || notes.length < 1}
-            className="flex items-center text-xs bg-indigo-50 hover:bg-indigo-100 text-indigo-700 px-3 py-1.5 rounded-full transition-colors disabled:opacity-50"
-          >
-            {isOrganizing ? <span className="animate-pulse">整理中...</span> : <><Sparkles className="w-3 h-3 mr-1" /> AI 整理</>}
-          </button>
-        </div>
-
-        <div className="flex-1 overflow-y-auto p-4 space-y-4">
-          {notes.length === 0 && !draftNote.quote && (
-            <div className="h-full flex flex-col items-center justify-center text-slate-400 opacity-70">
-              <Edit3 className="w-12 h-12 mb-3" />
-              <p className="m-0">左侧选中文本开始记录</p>
+      {/* ================= Notes Panel (collapsible) ================= */}
+      {notesOpen && (
+        <div className="w-[40%] h-full bg-[#fbfbf9] flex flex-col transition-all duration-300">
+          <div className="h-14 border-b border-slate-200 flex items-center justify-between px-6 bg-white shadow-sm z-10">
+            <div className="flex items-center">
+              <Edit3 className="w-5 h-5 mr-2 text-emerald-600" />
+              <h2 className="font-semibold m-0">我的笔记 <span className="text-sm font-normal text-slate-400">({notes.length})</span></h2>
             </div>
-          )}
-          {notes.map(note => (
-            <div key={note.id} className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm relative group hover:border-emerald-200 transition-colors">
-              <button onClick={() => deleteNote(note.id)} className="absolute top-3 right-3 text-slate-300 hover:text-red-500 opacity-0 group-hover:opacity-100 transition-opacity">
-                <Trash2 className="w-4 h-4" />
-              </button>
-              {note.quote && (
-                <div className="border-l-4 border-yellow-300 pl-3 mb-3 text-sm text-slate-500 italic bg-slate-50 py-2 pr-2 rounded-r">
-                  "{note.quote}"
-                </div>
-              )}
-              <div className="text-slate-800">{note.content}</div>
-              <div className="text-[10px] text-slate-400 mt-2 text-right">{note.timestamp}</div>
-            </div>
-          ))}
-        </div>
-
-        <div className="p-4 bg-white border-t border-slate-200">
-          {draftNote.quote && (
-            <div className="mb-2 text-xs bg-yellow-50 text-yellow-800 p-2 rounded flex items-start border border-yellow-100">
-              <span className="font-semibold mr-1 min-w-max">已选:</span>
-              <span className="truncate">{draftNote.quote}</span>
-            </div>
-          )}
-          <textarea
-            value={draftNote.content}
-            onChange={(e) => setDraftNote({ ...draftNote, content: e.target.value })}
-            placeholder="写下你的思考..."
-            className="w-full h-28 p-3 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/50 resize-none text-sm"
-          />
-          <div className="flex space-x-2 mt-2">
             <button
-              onClick={polishNote}
-              disabled={!draftNote.content.trim() || isPolishing}
-              className="flex-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-medium py-2 rounded-lg transition-colors flex items-center justify-center disabled:opacity-50 disabled:cursor-not-allowed text-sm"
+              onClick={exportNotes}
+              disabled={notes.length === 0}
+              className="flex items-center text-xs bg-emerald-50 hover:bg-emerald-100 text-emerald-700 px-3 py-1.5 rounded-full transition-colors disabled:opacity-50"
             >
-              {isPolishing ? <span className="animate-pulse">处理中...</span> : <><Wand2 className="w-4 h-4 mr-1" /> 扩写与润色</>}
+              <Download className="w-3 h-3 mr-1" /> 导出 Markdown
             </button>
+          </div>
+
+          <div className="flex-1 overflow-y-auto p-4 space-y-4">
+            {notes.length === 0 && !draftNote.quote && (
+              <div className="h-full flex flex-col items-center justify-center text-slate-400 opacity-70">
+                <Edit3 className="w-12 h-12 mb-3" />
+                <p className="m-0">左侧选中文本开始记录</p>
+                <p className="m-0 text-xs mt-2">笔记自动保存，刷新不丢失</p>
+              </div>
+            )}
+            {notes.map(note => (
+              <div key={note.id} className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm relative group hover:border-emerald-200 transition-colors">
+                <button onClick={() => deleteNote(note.id)} className="absolute top-3 right-3 text-slate-300 hover:text-red-500 opacity-0 group-hover:opacity-100 transition-opacity">
+                  <Trash2 className="w-4 h-4" />
+                </button>
+                {note.quote && (
+                  <div className="border-l-4 border-yellow-300 pl-3 mb-3 text-sm text-slate-500 italic bg-slate-50 py-2 pr-2 rounded-r">
+                    "{note.quote}"
+                  </div>
+                )}
+                <div className="text-slate-800 text-sm">{note.content}</div>
+                <div className="text-[10px] text-slate-400 mt-2 text-right flex justify-between">
+                  <span className="text-slate-300">{note.book}{note.chapter ? ` · ${note.chapter}` : ''}</span>
+                  <span>{note.timestamp}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* Note input area */}
+          <div className="p-4 bg-white border-t border-slate-200">
+            {draftNote.quote && (
+              <div className="mb-2 text-xs bg-yellow-50 text-yellow-800 p-2 rounded flex items-start border border-yellow-100">
+                <span className="font-semibold mr-1 min-w-max">已选:</span>
+                <span className="line-clamp-2">{draftNote.quote}</span>
+              </div>
+            )}
+            <textarea
+              value={draftNote.content}
+              onChange={(e) => setDraftNote({ ...draftNote, content: e.target.value })}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                  e.preventDefault();
+                  saveNote();
+                }
+              }}
+              placeholder="写下你的思考... (Ctrl+Enter 保存)"
+              className="w-full h-28 p-3 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/50 resize-none text-sm"
+            />
             <button
               onClick={saveNote}
               disabled={!draftNote.content.trim()}
-              className="flex-1 bg-emerald-600 hover:bg-emerald-700 text-white font-medium py-2 rounded-lg transition-colors flex items-center justify-center disabled:opacity-50 disabled:cursor-not-allowed text-sm"
+              className="mt-2 w-full bg-emerald-600 hover:bg-emerald-700 text-white font-medium py-2.5 rounded-lg transition-colors flex items-center justify-center disabled:opacity-50 disabled:cursor-not-allowed text-sm"
             >
               <CheckCircle2 className="w-4 h-4 mr-1" /> 保存笔记
             </button>
           </div>
         </div>
-      </div>
-
-      {/* ================= Column 3: AI Chat (30%) ================= */}
-      <div className="w-[30%] h-full bg-white flex flex-col">
-        <div className="h-14 border-b border-slate-200 flex items-center justify-between px-6 bg-slate-50/50">
-          <div className="flex items-center">
-            <MessageSquare className="w-5 h-5 mr-2 text-blue-600" />
-            <h2 className="font-semibold m-0">AI 伴读</h2>
-          </div>
-          <button
-            onClick={generateQuiz}
-            disabled={isChatLoading}
-            className="flex items-center text-xs bg-amber-50 hover:bg-amber-100 text-amber-700 px-3 py-1.5 rounded-full transition-colors disabled:opacity-50"
-          >
-            <Lightbulb className="w-3 h-3 mr-1" /> 生成测验
-          </button>
-        </div>
-
-        <div className="flex-1 overflow-y-auto p-4 space-y-4">
-          {chatMessages.map((msg, idx) => (
-            <div key={idx} className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}>
-              <div className={`text-xs mb-1 text-slate-400 ${msg.role === 'user' ? 'mr-2' : 'ml-2'}`}>
-                {msg.role === 'user' ? '你' : 'AI 助手'}
-              </div>
-              <div className={`max-w-[90%] p-3 rounded-2xl text-sm ${
-                msg.role === 'user'
-                  ? 'bg-blue-600 text-white rounded-tr-sm'
-                  : 'bg-slate-100 text-slate-800 rounded-tl-sm whitespace-pre-wrap'
-              }`}>
-                {msg.text}
-              </div>
-            </div>
-          ))}
-          {isChatLoading && (
-            <div className="flex flex-col items-start">
-              <div className="bg-slate-100 text-slate-500 p-3 rounded-2xl rounded-tl-sm text-sm flex items-center space-x-1">
-                <span className="w-2 h-2 bg-slate-400 rounded-full animate-bounce" style={{ animationDelay: '0ms' }}></span>
-                <span className="w-2 h-2 bg-slate-400 rounded-full animate-bounce" style={{ animationDelay: '150ms' }}></span>
-                <span className="w-2 h-2 bg-slate-400 rounded-full animate-bounce" style={{ animationDelay: '300ms' }}></span>
-              </div>
-            </div>
-          )}
-          <div ref={chatEndRef} />
-        </div>
-
-        <div className="p-4 border-t border-slate-200 bg-white">
-          <div className="flex items-end bg-slate-50 border border-slate-200 rounded-xl overflow-hidden focus-within:ring-2 focus-within:ring-blue-500/50 transition-shadow">
-            <textarea
-              value={chatInput}
-              onChange={(e) => setChatInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault();
-                  handleSendMessage();
-                }
-              }}
-              placeholder="向 AI 提问..."
-              className="flex-1 max-h-32 min-h-[44px] p-3 bg-transparent border-none focus:outline-none resize-none text-sm"
-              rows={1}
-            />
-            <button
-              onClick={handleSendMessage}
-              disabled={!chatInput.trim() || isChatLoading}
-              className="p-3 text-blue-600 hover:text-blue-800 disabled:text-slate-300 transition-colors"
-            >
-              <Send className="w-5 h-5" />
-            </button>
-          </div>
-        </div>
-      </div>
+      )}
 
     </div>
   );
